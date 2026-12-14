@@ -26,6 +26,7 @@
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </None>
     <Resource Include="icon.png" />
+    <Resource Include="icon.ico" />
   </ItemGroup>
 
 </Project>

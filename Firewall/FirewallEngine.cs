@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using FirewallConsole.Storage;
 
 namespace FirewallConsole.Firewall;
@@ -329,6 +332,7 @@ public class FirewallEngine
 
     public void UpdateRule(FirewallRuleModel oldModel, FirewallRuleModel newModel)
     {
+        // If the old rule cannot be removed, stop here instead of creating a duplicate.
         DeleteRule(oldModel);
         AddRule(newModel);
     }
@@ -448,22 +452,344 @@ public class FirewallEngine
         }
     }
 
+    // ------------------------------------------------------------------
+    //  Deletion
+    //
+    //  INetFwRules.Remove(name) is direction-blind, removes only the FIRST rule
+    //  with that name, and does not work for indirect-resource names such as
+    //  "@FirewallAPI.dll,-80204". So rules are located by their full identity
+    //  (name + direction + app + protocol + ports, the same Id the UI uses),
+    //  renamed to a unique temporary name and removed by that name. If COM
+    //  refuses, the rule is removed with PowerShell's Remove-NetFirewallRule,
+    //  which works on the rule's internal ID (what wf.msc uses).
+    // ------------------------------------------------------------------
+
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHLoadIndirectString(string pszSource, StringBuilder pszOutBuf, int cchOutBuf, IntPtr ppvReserved);
+
+    private static string ResolveDisplayName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || !name.StartsWith('@')) return name;
+        try
+        {
+            var sb = new StringBuilder(1024);
+            return SHLoadIndirectString(name, sb, sb.Capacity, IntPtr.Zero) == 0 ? sb.ToString() : name;
+        }
+        catch
+        {
+            return name;
+        }
+    }
+
+    private sealed class ComCandidate
+    {
+        public object Rule = null!;
+        public string RawName = "";
+        public string Id = "";
+        public string Action = "";
+        public string Profiles = "";
+        public string LocalAddresses = "";
+        public string RemoteAddresses = "";
+    }
+
     public void DeleteRule(FirewallRuleModel target)
     {
+        var (_, failed) = DeleteRules(new List<FirewallRuleModel> { target });
+        if (failed.Count > 0)
+            throw new InvalidOperationException($"Windows refused to delete the rule '{target.Name}'.");
+    }
+
+    /// <summary>
+    /// Deletes the given rules. Returns the rules that were really removed and the ones that could not be.
+    /// Only rules that were really removed are cleaned out of firecon.ini.
+    /// </summary>
+    public (List<FirewallRuleModel> Deleted, List<FirewallRuleModel> Failed) DeleteRules(IReadOnlyList<FirewallRuleModel> targets)
+    {
+        foreach (var t in targets)
+        {
+            if (string.IsNullOrWhiteSpace(t.Id))
+            {
+                t.Id = FirewallRuleModel.ComputeRuleId(t.Name, t.Direction, t.ApplicationName, t.Protocol, t.LocalPorts, t.RemotePorts);
+            }
+        }
+
+        var removed = new HashSet<FirewallRuleModel>();
+
+        try
+        {
+            removed.UnionWith(DeleteViaCom(targets));
+        }
+        catch { }
+
+        var remaining = targets.Where(t => !removed.Contains(t)).ToList();
+        if (remaining.Count > 0)
+        {
+            removed.UnionWith(DeleteViaPowerShell(remaining));
+        }
+
+        var deleted = targets.Where(removed.Contains).ToList();
+        var failed = targets.Where(t => !removed.Contains(t)).ToList();
+
+        foreach (var t in deleted)
+        {
+            _config.RemoveSection($"Rule_{t.Id}");
+            _config.RemoveKey("ApprovedRules", t.Id);
+            _config.RemoveKey("AutoDisabled", t.Id);
+        }
+        if (deleted.Count > 0)
+        {
+            _config.Save(_iniPath);
+        }
+
+        return (deleted, failed);
+    }
+
+    private HashSet<FirewallRuleModel> DeleteViaCom(IReadOnlyList<FirewallRuleModel> targets)
+    {
+        var done = new HashSet<FirewallRuleModel>();
+        var wantedNames = new HashSet<string>(targets.Select(t => t.Name), StringComparer.Ordinal);
+        var wantedIds = new HashSet<string>(targets.Select(t => t.Id), StringComparer.OrdinalIgnoreCase);
+        var candidates = new List<ComCandidate>();
+
         dynamic policy = GetPolicy();
         try
         {
-            policy.Rules.Remove(target.Name);
+            // Pass 1: find every live rule whose full identity matches one of the targets.
+            dynamic rules = policy.Rules;
+            try
+            {
+                foreach (dynamic rule in rules)
+                {
+                    bool keep = false;
+                    try
+                    {
+                        string name = (string)(rule.Name ?? "");
+                        if (wantedNames.Contains(name))
+                        {
+                            string dir = ((int)rule.Direction) == 1 ? "Inbound" : "Outbound";
+                            string app = (string)(rule.ApplicationName ?? "");
+                            string proto = ConvertProtocol((int)rule.Protocol);
+                            string lp = (string)(rule.LocalPorts ?? "*");
+                            string rp = (string)(rule.RemotePorts ?? "*");
+                            string id = FirewallRuleModel.ComputeRuleId(name, dir, app, proto, lp, rp);
+
+                            if (wantedIds.Contains(id))
+                            {
+                                string action = ((int)rule.Action) == 1 ? "Allow" : "Block";
+                                string profiles = ((int)rule.Profiles) == 0x7FFFFFFF ? "All" : (((object)rule.Profiles).ToString() ?? "");
+                                string la = (string)(rule.LocalAddresses ?? "*");
+                                string ra = (string)(rule.RemoteAddresses ?? "*");
+
+                                candidates.Add(new ComCandidate
+                                {
+                                    Rule = rule,
+                                    RawName = name,
+                                    Id = id,
+                                    Action = action,
+                                    Profiles = profiles,
+                                    LocalAddresses = la,
+                                    RemoteAddresses = ra
+                                });
+                                keep = true;
+                            }
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (!keep && rule != null && Marshal.IsComObject(rule))
+                        {
+                            Marshal.ReleaseComObject(rule);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (rules != null && Marshal.IsComObject(rules)) Marshal.ReleaseComObject(rules);
+            }
+
+            // Pass 2: pair each target with exactly one live rule (never the same rule twice).
+            var used = new HashSet<ComCandidate>();
+            var plan = new List<(FirewallRuleModel Target, ComCandidate Cand)>();
+            foreach (var t in targets)
+            {
+                var pool = candidates
+                    .Where(c => !used.Contains(c) && string.Equals(c.Id, t.Id, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (pool.Count == 0) continue;
+
+                var best = pool.FirstOrDefault(c =>
+                               c.Action == t.Action &&
+                               c.Profiles == t.Profiles &&
+                               c.LocalAddresses == t.LocalAddresses &&
+                               c.RemoteAddresses == t.RemoteAddresses)
+                           ?? pool[0];
+                used.Add(best);
+                plan.Add((t, best));
+            }
+
+            // Pass 3: give every chosen rule a unique temporary name.
+            var renamed = new List<(FirewallRuleModel Target, ComCandidate Cand, string Tmp)>();
+            foreach (var (target, cand) in plan)
+            {
+                string tmp = "__fc_del_" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    dynamic r = cand.Rule;
+                    r.Name = tmp;
+                    renamed.Add((target, cand, tmp));
+                }
+                catch { }
+            }
+
+            // Pass 4: remove them by that unique name.
+            dynamic removeRules = policy.Rules;
+            try
+            {
+                foreach (var (target, cand, tmp) in renamed)
+                {
+                    try
+                    {
+                        removeRules.Remove(tmp);
+                        done.Add(target);
+                    }
+                    catch
+                    {
+                        // Put the original name back so nothing is left half-renamed.
+                        try
+                        {
+                            dynamic r = cand.Rule;
+                            r.Name = cand.RawName;
+                        }
+                        catch { }
+                    }
+                }
+            }
+            finally
+            {
+                if (removeRules != null && Marshal.IsComObject(removeRules)) Marshal.ReleaseComObject(removeRules);
+            }
+        }
+        finally
+        {
+            foreach (var c in candidates)
+            {
+                if (c.Rule != null && Marshal.IsComObject(c.Rule)) Marshal.ReleaseComObject(c.Rule);
+            }
+            if (policy != null && Marshal.IsComObject(policy)) Marshal.ReleaseComObject(policy);
+        }
+
+        return done;
+    }
+
+    private const string PsDeleteScript = """
+$ErrorActionPreference = 'Stop'
+$data = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('@@DATA@@'))
+
+function Norm($v) {
+    if ($null -eq $v) { return '*' }
+    $s = ((@($v) | ForEach-Object { "$_" }) -join ',') -replace '\s', ''
+    if ($s -eq '' -or $s -eq 'Any') { return '*' }
+    return $s.ToLowerInvariant()
+}
+
+$all = @(Get-NetFirewallRule)
+$done = @{}
+
+foreach ($line in ($data -split "`n")) {
+    if (-not $line.Trim()) { continue }
+    try {
+        $f = $line.TrimEnd("`r") -split "`t"
+        $idx = $f[0]; $name = $f[1]; $dir = $f[2]; $app = $f[3]; $proto = $f[4]; $lp = $f[5]; $rp = $f[6]
+
+        $cands = @($all | Where-Object {
+            $_.DisplayName -eq $name -and "$($_.Direction)" -eq $dir -and -not $done.ContainsKey("$($_.InstanceID)")
+        })
+
+        foreach ($r in $cands) {
+            $a = $r | Get-NetFirewallApplicationFilter
+            $p = $r | Get-NetFirewallPortFilter
+            $prog = "$($a.Program)"
+            if ($prog -eq 'Any') { $prog = '' }
+            $pp = "$($p.Protocol)"
+            if (@('TCP', 'UDP', 'ICMPv4', 'ICMPv6') -notcontains $pp) { $pp = 'Any' }
+
+            if (($prog -ieq $app) -and ($pp -ieq $proto) -and ((Norm ($p.LocalPort)) -eq (Norm $lp)) -and ((Norm ($p.RemotePort)) -eq (Norm $rp))) {
+                $r | Remove-NetFirewallRule
+                $done["$($r.InstanceID)"] = $true
+                Write-Output "OK`t$idx"
+                break
+            }
+        }
+    }
+    catch { }
+}
+""";
+
+    private static HashSet<FirewallRuleModel> DeleteViaPowerShell(IReadOnlyList<FirewallRuleModel> targets)
+    {
+        var done = new HashSet<FirewallRuleModel>();
+
+        static string Clean(string? s) => (s ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+
+        var data = new StringBuilder();
+        for (int i = 0; i < targets.Count; i++)
+        {
+            var t = targets[i];
+            data.Append(i).Append('\t')
+                .Append(Clean(ResolveDisplayName(t.Name))).Append('\t')
+                .Append(Clean(t.Direction)).Append('\t')
+                .Append(Clean(t.ApplicationName)).Append('\t')
+                .Append(Clean(t.Protocol)).Append('\t')
+                .Append(Clean(t.LocalPorts)).Append('\t')
+                .Append(Clean(t.RemotePorts)).Append('\n');
+        }
+
+        string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(data.ToString()));
+        string script = PsDeleteScript.Replace("@@DATA@@", b64);
+        string scriptPath = Path.Combine(Path.GetTempPath(), "fc_del_" + Guid.NewGuid().ToString("N") + ".ps1");
+
+        try
+        {
+            File.WriteAllText(scriptPath, script, new UTF8Encoding(true));
+
+            var psi = new ProcessStartInfo("powershell.exe",
+                $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{scriptPath}\"")
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true
+            };
+
+            using var p = Process.Start(psi);
+            if (p == null) return done;
+
+            var outputTask = p.StandardOutput.ReadToEndAsync();
+            if (!p.WaitForExit(120000))
+            {
+                try { p.Kill(true); } catch { }
+                return done;
+            }
+
+            string output = outputTask.GetAwaiter().GetResult();
+            foreach (var rawLine in output.Split('\n'))
+            {
+                var line = rawLine.Trim();
+                if (line.StartsWith("OK\t", StringComparison.Ordinal) &&
+                    int.TryParse(line.Substring(3), out int idx) &&
+                    idx >= 0 && idx < targets.Count)
+                {
+                    done.Add(targets[idx]);
+                }
+            }
         }
         catch { }
         finally
         {
-            if (policy != null && Marshal.IsComObject(policy)) Marshal.ReleaseComObject(policy);
+            try { File.Delete(scriptPath); } catch { }
         }
 
-        _config.RemoveSection($"Rule_{target.Id}");
-        _config.RemoveKey("ApprovedRules", target.Id);
-        _config.RemoveKey("AutoDisabled", target.Id);
-        _config.Save(_iniPath);
+        return done;
     }
 }

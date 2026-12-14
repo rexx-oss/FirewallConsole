@@ -4,7 +4,7 @@
         Title="Firewall Console (.NET 10)" 
         Height="780" Width="1220"
         WindowStartupLocation="CenterScreen"
-        Icon="icon.png"
+        Icon="icon.ico"
         AllowDrop="True"
         DragOver="Window_DragOver"
         Drop="Window_Drop"

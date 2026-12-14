@@ -118,72 +118,20 @@ public partial class MainWindow : Window
             Visible = true
         };
 
+        // The window / taskbar icon comes from Icon="icon.ico" in MainWindow.xaml (multi-size .ico,
+        // WPF picks the best frame for the current DPI). The tray icon is loaded from the same
+        // embedded .ico at the exact small-icon size of the system, so it is not rescaled.
         try
         {
-            var icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "icon.ico");
-            if (File.Exists(icoPath))
+            var sri = Application.GetResourceStream(new Uri("pack://application:,,,/icon.ico", UriKind.Absolute));
+            if (sri != null)
             {
-                try
-                {
-                    _notifyIcon.Icon = new System.Drawing.Icon(icoPath, 16, 16);
-                    this.Icon = BitmapFrame.Create(new Uri(icoPath, UriKind.Absolute));
-                }
-                catch { }
+                using var iconStream = sri.Stream;
+                _notifyIcon.Icon = new System.Drawing.Icon(iconStream, WinForms.SystemInformation.SmallIconSize);
             }
-
-            if (_notifyIcon.Icon == null || this.Icon == null)
+            else
             {
-                var resUri = new Uri("pack://application:,,,/icon.png", UriKind.Absolute);
-                var streamInfo = Application.GetResourceStream(resUri);
-
-                if (streamInfo != null)
-                {
-                    using var mem = new MemoryStream();
-                    streamInfo.Stream.CopyTo(mem);
-                    mem.Position = 0;
-
-                    this.Icon = BitmapFrame.Create(mem, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
-
-                    mem.Position = 0;
-                    using var originalBmp = new System.Drawing.Bitmap(mem);
-                    using var trayBmp = new System.Drawing.Bitmap(16, 16, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-                    using (var g = System.Drawing.Graphics.FromImage(trayBmp))
-                    {
-                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
-                        g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-                        g.Clear(System.Drawing.Color.Transparent);
-                        g.DrawImage(originalBmp, new System.Drawing.Rectangle(0, 0, 16, 16));
-                    }
-
-                    IntPtr hIcon = trayBmp.GetHicon();
-                    _notifyIcon.Icon = System.Drawing.Icon.FromHandle(hIcon);
-                }
-                else
-                {
-                    var loosePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "icon.png");
-                    if (File.Exists(loosePath))
-                    {
-                        this.Icon = new BitmapImage(new Uri(loosePath, UriKind.Absolute));
-                        using var originalBmp = new System.Drawing.Bitmap(loosePath);
-                        using var trayBmp = new System.Drawing.Bitmap(16, 16, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-                        using (var g = System.Drawing.Graphics.FromImage(trayBmp))
-                        {
-                            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
-                            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-                            g.Clear(System.Drawing.Color.Transparent);
-                            g.DrawImage(originalBmp, new System.Drawing.Rectangle(0, 0, 16, 16));
-                        }
-
-                        IntPtr hIcon = trayBmp.GetHicon();
-                        _notifyIcon.Icon = System.Drawing.Icon.FromHandle(hIcon);
-                    }
-                    else
-                    {
-                        _notifyIcon.Icon = System.Drawing.SystemIcons.Application;
-                    }
-                }
+                _notifyIcon.Icon = System.Drawing.SystemIcons.Application;
             }
         }
         catch
@@ -311,8 +259,13 @@ public partial class MainWindow : Window
     {
         _allRules = await Task.Run(() => _engine.GetAllRules());
         ApplyFilter();
-        StatsLabel.Text = $"Total Outbound: {_allRules.Count(r => r.Direction == "Outbound")} | Total Inbound: {_allRules.Count(r => r.Direction == "Inbound")}";
+        UpdateStatsLabel();
         TrimWorkingSet();
+    }
+
+    private void UpdateStatsLabel()
+    {
+        StatsLabel.Text = $"Total Outbound: {_allRules.Count(r => r.Direction == "Outbound")} | Total Inbound: {_allRules.Count(r => r.Direction == "Inbound")}";
     }
 
     private void ApplyFilter()
@@ -468,9 +421,19 @@ public partial class MainWindow : Window
         if (dialog.ShowDialog() == true && dialog.CreatedRule != null)
         {
             StatusLabel.Text = $"Updating rule '{dialog.CreatedRule.Name}'...";
-            await Task.Run(() => _engine.UpdateRule(ruleToEdit, dialog.CreatedRule));
-            await ReloadRulesAsync();
-            StatusLabel.Text = $"Rule '{dialog.CreatedRule.Name}' updated.";
+            try
+            {
+                await Task.Run(() => _engine.UpdateRule(ruleToEdit, dialog.CreatedRule));
+                await ReloadRulesAsync();
+                StatusLabel.Text = $"Rule '{dialog.CreatedRule.Name}' updated.";
+            }
+            catch (Exception ex)
+            {
+                await ReloadRulesAsync();
+                StatusLabel.Text = $"Could not update rule '{ruleToEdit.Name}'.";
+                MessageBox.Show($"Could not update the rule:\n{ex.Message}", "Update Failed",
+                                MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
     }
 
@@ -557,15 +520,44 @@ public partial class MainWindow : Window
 
         var res = MessageBox.Show($"Permanently delete {selected.Count} rule(s)?", "Confirm Delete",
                                   MessageBoxButton.YesNo, MessageBoxImage.Warning);
-        if (res == MessageBoxResult.Yes)
+        if (res != MessageBoxResult.Yes) return;
+
+        StatusLabel.Text = $"Deleting {selected.Count} rule(s)...";
+        try
         {
-            StatusLabel.Text = $"Deleting {selected.Count} rule(s)...";
-            await Task.Run(() =>
+            var (deleted, failed) = await Task.Run(() => _engine.DeleteRules(selected));
+
+            // Remove what was really deleted from the grid immediately (same model objects),
+            // then reload from Windows below to show the real state.
+            if (deleted.Count > 0)
             {
-                foreach (var r in selected) _engine.DeleteRule(r);
-            });
+                var gone = new HashSet<FirewallRuleModel>(deleted);
+                _allRules = _allRules.Where(r => !gone.Contains(r)).ToList();
+                ApplyFilter();
+                UpdateStatsLabel();
+            }
+
+            if (failed.Count > 0)
+            {
+                StatusLabel.Text = $"Deleted {deleted.Count} rule(s); {failed.Count} could not be deleted.";
+                var names = string.Join("\n", failed.Take(10).Select(r => $"  {r.Direction}: {r.Name}"));
+                MessageBox.Show(
+                    $"Windows refused to delete {failed.Count} rule(s). They may be locked by Group Policy or the system:\n\n{names}",
+                    "Delete Incomplete", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            else
+            {
+                StatusLabel.Text = $"Deleted {deleted.Count} rule(s).";
+            }
+
             await ReloadRulesAsync();
-            StatusLabel.Text = $"Deleted {selected.Count} rule(s).";
+        }
+        catch (Exception ex)
+        {
+            StatusLabel.Text = "Delete failed.";
+            MessageBox.Show($"Delete failed: {ex.Message}", "Delete Failed",
+                            MessageBoxButton.OK, MessageBoxImage.Error);
+            await ReloadRulesAsync();
         }
     }
 
