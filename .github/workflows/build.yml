@@ -1,19 +1,37 @@
-- name: Convert icon.png to Multi-Resolution icon.ico
+name: Manual Build Artifact
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Convert icon.png to Multi-Resolution icon.ico
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing
           $src = [System.Drawing.Bitmap]::FromFile("icon.png")
           $sizes = @(16, 24, 32, 48, 64, 128, 256)
-          
+
           $ms = New-Object System.IO.MemoryStream
           $bw = New-Object System.IO.BinaryWriter $ms
 
           # ICONDIR Header
-          $bw.Write([UInt16]0)      # Reserved
-          $bw.Write([UInt16]1)      # Type 1 = ICO
-          $bw.Write([UInt16]$sizes.Count) # Count of images
+          $bw.Write([UInt16]0)
+          $bw.Write([UInt16]1)
+          $bw.Write([UInt16]$sizes.Count)
 
-          $pngStreams = @()
+          $pngList = New-Object System.Collections.Generic.List[byte[]]
           $offset = 6 + (16 * $sizes.Count)
 
           foreach ($sz in $sizes) {
@@ -31,27 +49,46 @@
               $dest.Dispose()
 
               $bytes = $imgMs.ToArray()
-              $pngStreams += $bytes
+              $imgMs.Dispose()
+              $pngList.Add($bytes)
 
-              # ICONDIRENTRY
-              $bw.Write([byte]$(if ($sz -ge 256) { 0 } else { $sz })) # Width
-              $bw.Write([byte]$(if ($sz -ge 256) { 0 } else { $sz })) # Height
-              $bw.Write([byte]0)                                      # Color count
-              $bw.Write([byte]0)                                      # Reserved
-              $bw.Write([UInt16]1)                                    # Color planes
-              $bw.Write([UInt16]32)                                   # Bit count
-              $bw.Write([UInt32]$bytes.Length)                        # Image bytes size
-              $bw.Write([UInt32]$offset)                              # Image data offset
-              
+              # ICONDIRENTRY (256 is encoded as 0)
+              $bw.Write([byte]$(if ($sz -ge 256) { 0 } else { $sz }))
+              $bw.Write([byte]$(if ($sz -ge 256) { 0 } else { $sz }))
+              $bw.Write([byte]0)
+              $bw.Write([byte]0)
+              $bw.Write([UInt16]1)
+              $bw.Write([UInt16]32)
+              $bw.Write([UInt32]$bytes.Length)
+              $bw.Write([UInt32]$offset)
+
               $offset += $bytes.Length
           }
 
-          foreach ($b in $pngStreams) {
-              $bw.Write($b)
+          foreach ($rawBytes in $pngList) {
+              $bw.Write($rawBytes)
           }
 
           $bw.Flush()
           [System.IO.File]::WriteAllBytes("icon.ico", $ms.ToArray())
+
           $bw.Dispose()
           $ms.Dispose()
           $src.Dispose()
+
+      - name: Publish firecon.exe
+        run: >
+          dotnet publish FirewallConsole.csproj
+          -c Release
+          -r win-x64
+          --self-contained false
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -o ./publish
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firecon-win-x64
+          path: ./publish/firecon.exe
+          retention-days: 30
