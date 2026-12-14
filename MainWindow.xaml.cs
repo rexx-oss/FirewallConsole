@@ -120,37 +120,70 @@ public partial class MainWindow : Window
 
         try
         {
-            System.Drawing.Bitmap? bmp = null;
-            var resUri = new Uri("pack://application:,,,/icon.png", UriKind.Absolute);
-            var streamInfo = Application.GetResourceStream(resUri);
-
-            if (streamInfo != null)
+            var icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "icon.ico");
+            if (File.Exists(icoPath))
             {
-                using var mem = new MemoryStream();
-                streamInfo.Stream.CopyTo(mem);
-                mem.Position = 0;
-                bmp = new System.Drawing.Bitmap(mem);
-                mem.Position = 0;
-                this.Icon = BitmapFrame.Create(mem, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
-            }
-            else
-            {
-                var loosePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "icon.png");
-                if (File.Exists(loosePath))
+                try
                 {
-                    bmp = new System.Drawing.Bitmap(loosePath);
-                    this.Icon = new BitmapImage(new Uri(loosePath, UriKind.Absolute));
+                    _notifyIcon.Icon = new System.Drawing.Icon(icoPath, 16, 16);
+                    this.Icon = BitmapFrame.Create(new Uri(icoPath, UriKind.Absolute));
                 }
+                catch { }
             }
 
-            if (bmp != null)
+            if (_notifyIcon.Icon == null || this.Icon == null)
             {
-                IntPtr hIcon = bmp.GetHicon();
-                _notifyIcon.Icon = System.Drawing.Icon.FromHandle(hIcon);
-            }
-            else
-            {
-                _notifyIcon.Icon = System.Drawing.SystemIcons.Application;
+                var resUri = new Uri("pack://application:,,,/icon.png", UriKind.Absolute);
+                var streamInfo = Application.GetResourceStream(resUri);
+
+                if (streamInfo != null)
+                {
+                    using var mem = new MemoryStream();
+                    streamInfo.Stream.CopyTo(mem);
+                    mem.Position = 0;
+
+                    this.Icon = BitmapFrame.Create(mem, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+
+                    mem.Position = 0;
+                    using var originalBmp = new System.Drawing.Bitmap(mem);
+                    using var trayBmp = new System.Drawing.Bitmap(16, 16, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    using (var g = System.Drawing.Graphics.FromImage(trayBmp))
+                    {
+                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                        g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                        g.Clear(System.Drawing.Color.Transparent);
+                        g.DrawImage(originalBmp, new System.Drawing.Rectangle(0, 0, 16, 16));
+                    }
+
+                    IntPtr hIcon = trayBmp.GetHicon();
+                    _notifyIcon.Icon = System.Drawing.Icon.FromHandle(hIcon);
+                }
+                else
+                {
+                    var loosePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "icon.png");
+                    if (File.Exists(loosePath))
+                    {
+                        this.Icon = new BitmapImage(new Uri(loosePath, UriKind.Absolute));
+                        using var originalBmp = new System.Drawing.Bitmap(loosePath);
+                        using var trayBmp = new System.Drawing.Bitmap(16, 16, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                        using (var g = System.Drawing.Graphics.FromImage(trayBmp))
+                        {
+                            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                            g.Clear(System.Drawing.Color.Transparent);
+                            g.DrawImage(originalBmp, new System.Drawing.Rectangle(0, 0, 16, 16));
+                        }
+
+                        IntPtr hIcon = trayBmp.GetHicon();
+                        _notifyIcon.Icon = System.Drawing.Icon.FromHandle(hIcon);
+                    }
+                    else
+                    {
+                        _notifyIcon.Icon = System.Drawing.SystemIcons.Application;
+                    }
+                }
             }
         }
         catch
@@ -158,7 +191,6 @@ public partial class MainWindow : Window
             _notifyIcon.Icon = System.Drawing.SystemIcons.Application;
         }
 
-        // Native WPF Modern ContextMenu with rounded edges and dropshadow
         _trayContextMenu = new ContextMenu
         {
             Placement = PlacementMode.MousePoint
@@ -230,7 +262,6 @@ public partial class MainWindow : Window
         }
         ShowInTaskbar = true;
 
-        // Force window to foreground
         Topmost = true;
         Topmost = false;
         Activate();
