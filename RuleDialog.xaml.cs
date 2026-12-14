@@ -105,7 +105,7 @@ public partial class RuleDialog : Window
     {
         if (string.IsNullOrWhiteSpace(TxtName.Text))
         {
-            MessageBox.Show("Please enter a rule name.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ThemedMessageBox.Show(this, "Please enter a rule name.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 

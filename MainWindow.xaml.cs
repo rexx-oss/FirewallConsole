@@ -250,7 +250,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Startup error: {ex.Message}\n\nEnsure this application is run as Administrator.",
+            ThemedMessageBox.Show(this, $"Startup error: {ex.Message}\n\nEnsure this application is run as Administrator.",
                             "Initialization Failed", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -431,7 +431,7 @@ public partial class MainWindow : Window
             {
                 await ReloadRulesAsync();
                 StatusLabel.Text = $"Could not update rule '{ruleToEdit.Name}'.";
-                MessageBox.Show($"Could not update the rule:\n{ex.Message}", "Update Failed",
+                ThemedMessageBox.Show(this, $"Could not update the rule:\n{ex.Message}", "Update Failed",
                                 MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
@@ -518,7 +518,7 @@ public partial class MainWindow : Window
         var selected = GetSelectedRules();
         if (selected.Count == 0) return;
 
-        var res = MessageBox.Show($"Permanently delete {selected.Count} rule(s)?", "Confirm Delete",
+        var res = ThemedMessageBox.Show(this, $"Permanently delete {selected.Count} rule(s)?", "Confirm Delete",
                                   MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (res != MessageBoxResult.Yes) return;
 
@@ -541,7 +541,7 @@ public partial class MainWindow : Window
             {
                 StatusLabel.Text = $"Deleted {deleted.Count} rule(s); {failed.Count} could not be deleted.";
                 var names = string.Join("\n", failed.Take(10).Select(r => $"  {r.Direction}: {r.Name}"));
-                MessageBox.Show(
+                ThemedMessageBox.Show(this, 
                     $"Windows refused to delete {failed.Count} rule(s). They may be locked by Group Policy or the system:\n\n{names}",
                     "Delete Incomplete", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
@@ -555,7 +555,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             StatusLabel.Text = "Delete failed.";
-            MessageBox.Show($"Delete failed: {ex.Message}", "Delete Failed",
+            ThemedMessageBox.Show(this, $"Delete failed: {ex.Message}", "Delete Failed",
                             MessageBoxButton.OK, MessageBoxImage.Error);
             await ReloadRulesAsync();
         }
