@@ -1,46 +1,57 @@
-name: Build Artifact
-
-on:
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout Source
-        uses: actions/checkout@v4
-
-      - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Convert icon.png to icon.ico
+- name: Convert icon.png to Multi-Resolution icon.ico
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing
-          $bmp = [System.Drawing.Bitmap]::FromFile("icon.png")
-          $thumb = New-Object System.Drawing.Bitmap $bmp, (New-Object System.Drawing.Size 128, 128)
-          $h = $thumb.GetHicon()
-          $ico = [System.Drawing.Icon]::FromHandle($h)
-          $fs = [System.IO.FileStream]::new("icon.ico", [System.IO.FileMode]::Create)
-          $ico.Save($fs)
-          $fs.Close()
+          $src = [System.Drawing.Bitmap]::FromFile("icon.png")
+          $sizes = @(16, 24, 32, 48, 64, 128, 256)
+          
+          $ms = New-Object System.IO.MemoryStream
+          $bw = New-Object System.IO.BinaryWriter $ms
 
-      - name: Publish firecon.exe
-        run: >
-          dotnet publish FirewallConsole.csproj
-          -c Release
-          -r win-x64
-          --self-contained false
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          -o ./publish
+          # ICONDIR Header
+          $bw.Write([UInt16]0)      # Reserved
+          $bw.Write([UInt16]1)      # Type 1 = ICO
+          $bw.Write([UInt16]$sizes.Count) # Count of images
 
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: firecon-win-x64
-          path: ./publish/firecon.exe
-          retention-days: 30
+          $pngStreams = @()
+          $offset = 6 + (16 * $sizes.Count)
+
+          foreach ($sz in $sizes) {
+              $dest = New-Object System.Drawing.Bitmap $sz, $sz
+              $g = [System.Drawing.Graphics]::FromImage($dest)
+              $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+              $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+              $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+              $g.Clear([System.Drawing.Color]::Transparent)
+              $g.DrawImage($src, 0, 0, $sz, $sz)
+              $g.Dispose()
+
+              $imgMs = New-Object System.IO.MemoryStream
+              $dest.Save($imgMs, [System.Drawing.Imaging.ImageFormat]::Png)
+              $dest.Dispose()
+
+              $bytes = $imgMs.ToArray()
+              $pngStreams += $bytes
+
+              # ICONDIRENTRY
+              $bw.Write([byte]$(if ($sz -ge 256) { 0 } else { $sz })) # Width
+              $bw.Write([byte]$(if ($sz -ge 256) { 0 } else { $sz })) # Height
+              $bw.Write([byte]0)                                      # Color count
+              $bw.Write([byte]0)                                      # Reserved
+              $bw.Write([UInt16]1)                                    # Color planes
+              $bw.Write([UInt16]32)                                   # Bit count
+              $bw.Write([UInt32]$bytes.Length)                        # Image bytes size
+              $bw.Write([UInt32]$offset)                              # Image data offset
+              
+              $offset += $bytes.Length
+          }
+
+          foreach ($b in $pngStreams) {
+              $bw.Write($b)
+          }
+
+          $bw.Flush()
+          [System.IO.File]::WriteAllBytes("icon.ico", $ms.ToArray())
+          $bw.Dispose()
+          $ms.Dispose()
+          $src.Dispose()
