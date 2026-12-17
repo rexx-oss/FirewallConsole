@@ -38,6 +38,10 @@ public partial class MainWindow : Window
     private MenuItem? _trayModeMenuItem;
     private readonly DispatcherTimer _watchdogTimer = new();
     private bool _isClosingFromTray = false;
+    private RuleChangeWatcher? _ruleWatcher;
+    private bool _passScheduled;
+    private bool _passRunning;
+    private bool _passDirty;
 
     [DllImport("psapi.dll")]
     private static extern bool EmptyWorkingSet(IntPtr hProcess);
@@ -71,17 +75,8 @@ public partial class MainWindow : Window
         Loaded += MainWindow_Loaded;
 
         _watchdogTimer.Interval = TimeSpan.FromSeconds(15);
-        _watchdogTimer.Tick += async (s, e) =>
-        {
-            if (_isWhitelistMode)
-            {
-                var (disabled, _) = await Task.Run(() => _engine.SetOperatingMode(true));
-                if (disabled > 0 && IsVisible)
-                {
-                    await ReloadRulesAsync();
-                }
-            }
-        };
+        // Slow safety net only: the registry watcher (started in MainWindow_Loaded) reacts to rule changes instantly.
+        _watchdogTimer.Tick += (s, e) => ScheduleQuarantinePass();
     }
 
     private void ApplyTitleBarTheme()
@@ -201,8 +196,48 @@ public partial class MainWindow : Window
     private string GetModeText() =>
         _isWhitelistMode ? "Mode: Whitelist (Strict)" : "Mode: Blacklist (Permissive)";
 
+    // Called when the rule store changed (or by the slow safety-net timer). Changes arrive in bursts
+    // (an installer can add dozens of rules), so they are coalesced and the whole rule set is rescanned.
+    private async void ScheduleQuarantinePass()
+    {
+        if (_passRunning)
+        {
+            _passDirty = true;
+            return;
+        }
+        if (_passScheduled) return;
+
+        _passScheduled = true;
+        await Task.Delay(400);
+        _passScheduled = false;
+
+        _passRunning = true;
+        try
+        {
+            do
+            {
+                _passDirty = false;
+                var result = await Task.Run(() => _engine.QuarantineUnapproved());
+                if (result.Disabled > 0)
+                {
+                    StatusLabel.Text = $"{result.Disabled} new unapproved rule(s) disabled. See the review list.";
+                    if (IsVisible) await ReloadRulesAsync();
+                }
+            }
+            while (_passDirty);
+        }
+        catch { }
+        finally
+        {
+            _passRunning = false;
+        }
+    }
+
     public void RestoreWindow()
     {
+        // Rules may have changed while the window was hidden in the tray.
+        _ = ReloadRulesAsync();
+
         Show();
         if (WindowState == WindowState.Minimized)
         {
@@ -240,11 +275,14 @@ public partial class MainWindow : Window
             var (affected, retained) = await Task.Run(() => _engine.SetOperatingMode(_isWhitelistMode));
 
             await ReloadRulesAsync();
+
+            _ruleWatcher = new RuleChangeWatcher();
+            _ruleWatcher.RulesChanged += () => Dispatcher.BeginInvoke(new Action(ScheduleQuarantinePass));
+            bool watching = _ruleWatcher.Start();
+            _watchdogTimer.Interval = watching ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(15);
             _watchdogTimer.Start();
 
-            StatusLabel.Text = _isWhitelistMode
-                ? $"Whitelist Active: Restored {restored} rules. Suppressed {affected} unapproved rules."
-                : $"Blacklist Active: Restored {restored} rules. Operating permissively.";
+            StatusLabel.Text = $"{(_isWhitelistMode ? "Whitelist" : "Blacklist")} mode: restored {restored} rules, {affected} unapproved rule(s) disabled for review.";
 
             TrimWorkingSet();
         }
@@ -265,30 +303,67 @@ public partial class MainWindow : Window
 
     private void UpdateStatsLabel()
     {
-        StatsLabel.Text = $"Total Outbound: {_allRules.Count(r => r.Direction == "Outbound")} | Total Inbound: {_allRules.Count(r => r.Direction == "Inbound")}";
+        StatsLabel.Text = $"Total Outbound: {_allRules.Count(r => r.Direction == "Outbound")} | Total Inbound: {_allRules.Count(r => r.Direction == "Inbound")} | Needs review: {_allRules.Count(r => !r.IsApproved)}";
     }
 
     private void ApplyFilter()
     {
+        if (!IsInitialized) return;
+
         var filter = SearchBox.Text.Trim();
-        var currentTab = (RulesTabControl.SelectedItem as TabItem)?.Header?.ToString() ?? "Outbound Rules";
 
-        if (currentTab.Contains("Blocked")) return;
-
-        bool isOutbound = currentTab.Contains("Outbound");
-        var targetList = _allRules.Where(r => isOutbound ? r.Direction == "Outbound" : r.Direction == "Inbound");
-
+        IEnumerable<FirewallRuleModel> visible = _allRules;
         if (!string.IsNullOrWhiteSpace(filter))
         {
-            targetList = targetList.Where(r =>
+            visible = visible.Where(r =>
                 r.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
                 r.ApplicationName.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
                 r.LocalPorts.Contains(filter, StringComparison.OrdinalIgnoreCase));
         }
+        var visibleList = visible.ToList();
 
-        var result = targetList.ToList();
+        // Lower pane: everything that still needs a decision (both directions).
+        var review = visibleList.Where(r => !r.IsApproved).ToList();
+        ReviewGrid.ItemsSource = review;
+        UpdateReviewPanel(review.Count);
+
+        var currentTab = (RulesTabControl.SelectedItem as TabItem)?.Header?.ToString() ?? "Outbound Rules";
+        if (currentTab.Contains("Blocked")) return;
+
+        // Upper pane: current (approved) rules of the selected direction.
+        bool isOutbound = currentTab.Contains("Outbound");
+        var result = visibleList
+            .Where(r => r.IsApproved && (isOutbound ? r.Direction == "Outbound" : r.Direction == "Inbound"))
+            .ToList();
+
         if (isOutbound) OutboundGrid.ItemsSource = result;
         else InboundGrid.ItemsSource = result;
+    }
+
+    private void UpdateReviewPanel(int shown)
+    {
+        int total = _allRules.Count(r => !r.IsApproved);
+
+        if (total > 0)
+        {
+            ReviewCountText.Text = shown == total ? $"({total})" : $"({shown} of {total} shown)";
+
+            if (ReviewPanel.Visibility != Visibility.Visible)
+            {
+                ReviewPanel.Visibility = Visibility.Visible;
+                ReviewSplitter.Visibility = Visibility.Visible;
+                ReviewRow.MinHeight = 130;
+                MainRulesRow.Height = new GridLength(3, GridUnitType.Star);
+                ReviewRow.Height = new GridLength(1.3, GridUnitType.Star);
+            }
+        }
+        else if (ReviewPanel.Visibility != Visibility.Collapsed)
+        {
+            ReviewPanel.Visibility = Visibility.Collapsed;
+            ReviewSplitter.Visibility = Visibility.Collapsed;
+            ReviewRow.MinHeight = 0;
+            ReviewRow.Height = new GridLength(0);
+        }
     }
 
     private DataGrid GetActiveGrid() =>
@@ -319,15 +394,15 @@ public partial class MainWindow : Window
         UpdateModeButtonLabel();
 
         StatusLabel.Text = _isWhitelistMode
-            ? "Switching to Whitelist: Blocking unapproved outbound traffic..."
-            : "Switching to Blacklist: Allowing outbound traffic and restoring rules...";
+            ? "Switching to Whitelist: default outbound action = Block..."
+            : "Switching to Blacklist: default outbound action = Allow...";
 
         var (affected, retained) = await Task.Run(() => _engine.SetOperatingMode(_isWhitelistMode));
         await ReloadRulesAsync();
 
         StatusLabel.Text = _isWhitelistMode
-            ? $"Whitelist Mode Active. Default Outbound: Blocked. Suppressed {affected} rules."
-            : $"Blacklist Mode Active. Default Outbound: Allowed. Restored {affected} rules.";
+            ? $"Whitelist mode: default outbound is Block. {affected} unapproved rule(s) disabled."
+            : $"Blacklist mode: default outbound is Allow. {affected} unapproved rule(s) disabled.";
     }
 
     private void UpdateModeButtonLabel()
@@ -449,22 +524,71 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void Approve_Click(object sender, RoutedEventArgs e)
+    // ---------------- review list (unapproved rules) ----------------
+
+    private List<FirewallRuleModel> GetReviewSelection() =>
+        ReviewGrid.SelectedItems.Cast<FirewallRuleModel>().ToList();
+
+    private void ReviewGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        var selected = GetSelectedRules();
-        if (selected.Count == 0) return;
+        if (GetReviewSelection() is { Count: > 0 } list)
+        {
+            OpenEditRuleDialog(list[0]);
+        }
+    }
+
+    private async void ReviewApprove_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = GetReviewSelection();
+        if (selected.Count == 0)
+        {
+            StatusLabel.Text = "Select one or more rules in the review list first.";
+            return;
+        }
 
         StatusLabel.Text = $"Approving {selected.Count} rule(s)...";
-        await Task.Run(() =>
+        try
         {
-            foreach (var r in selected)
+            int reEnabled = 0;
+            await Task.Run(() =>
             {
-                _engine.ApproveRule(r);
-                _engine.SetRuleEnabled(r, true);
-            }
-        });
-        await ReloadRulesAsync();
-        StatusLabel.Text = $"Approved and enabled {selected.Count} rule(s).";
+                foreach (var r in selected)
+                {
+                    if (_engine.ApproveRule(r)) reEnabled++;
+                }
+            });
+            await ReloadRulesAsync();
+            StatusLabel.Text = reEnabled > 0
+                ? $"Approved {selected.Count} rule(s); {reEnabled} re-enabled."
+                : $"Approved {selected.Count} rule(s).";
+        }
+        catch (Exception ex)
+        {
+            StatusLabel.Text = "Approve failed.";
+            ThemedMessageBox.Show(this, $"Approve failed: {ex.Message}", "Approve Failed",
+                                  MessageBoxButton.OK, MessageBoxImage.Error);
+            await ReloadRulesAsync();
+        }
+    }
+
+    private async void ReviewDelete_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = GetReviewSelection();
+        if (selected.Count == 0)
+        {
+            StatusLabel.Text = "Select one or more rules in the review list first.";
+            return;
+        }
+
+        await DeleteRulesAsync(selected, $"Permanently delete {selected.Count} rule(s)?");
+    }
+
+    private async void ReviewDeleteAll_Click(object sender, RoutedEventArgs e)
+    {
+        var all = _allRules.Where(r => !r.IsApproved).ToList();
+        if (all.Count == 0) return;
+
+        await DeleteRulesAsync(all, $"Permanently delete all {all.Count} rule(s) waiting for review?\n\nThis cannot be undone.");
     }
 
     private async void Revoke_Click(object sender, RoutedEventArgs e)
@@ -481,7 +605,7 @@ public partial class MainWindow : Window
             }
         });
         await ReloadRulesAsync();
-        StatusLabel.Text = $"Revoked {selected.Count} rule(s).";
+        StatusLabel.Text = $"Revoked {selected.Count} rule(s); they were disabled and moved to the review list.";
     }
 
     private async void ToggleEnable_Click(object sender, RoutedEventArgs e)
@@ -518,8 +642,15 @@ public partial class MainWindow : Window
         var selected = GetSelectedRules();
         if (selected.Count == 0) return;
 
-        var res = ThemedMessageBox.Show(this, $"Permanently delete {selected.Count} rule(s)?", "Confirm Delete",
-                                  MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        await DeleteRulesAsync(selected, $"Permanently delete {selected.Count} rule(s)?");
+    }
+
+    private async Task DeleteRulesAsync(List<FirewallRuleModel> selected, string confirmText)
+    {
+        if (selected.Count == 0) return;
+
+        var res = ThemedMessageBox.Show(this, confirmText, "Confirm Delete",
+                                        MessageBoxButton.YesNo, MessageBoxImage.Warning);
         if (res != MessageBoxResult.Yes) return;
 
         StatusLabel.Text = $"Deleting {selected.Count} rule(s)...";
@@ -527,7 +658,7 @@ public partial class MainWindow : Window
         {
             var (deleted, failed) = await Task.Run(() => _engine.DeleteRules(selected));
 
-            // Remove what was really deleted from the grid immediately (same model objects),
+            // Remove what was really deleted from the grids immediately (same model objects),
             // then reload from Windows below to show the real state.
             if (deleted.Count > 0)
             {
@@ -541,7 +672,7 @@ public partial class MainWindow : Window
             {
                 StatusLabel.Text = $"Deleted {deleted.Count} rule(s); {failed.Count} could not be deleted.";
                 var names = string.Join("\n", failed.Take(10).Select(r => $"  {r.Direction}: {r.Name}"));
-                ThemedMessageBox.Show(this, 
+                ThemedMessageBox.Show(this,
                     $"Windows refused to delete {failed.Count} rule(s). They may be locked by Group Policy or the system:\n\n{names}",
                     "Delete Incomplete", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
@@ -556,7 +687,7 @@ public partial class MainWindow : Window
         {
             StatusLabel.Text = "Delete failed.";
             ThemedMessageBox.Show(this, $"Delete failed: {ex.Message}", "Delete Failed",
-                            MessageBoxButton.OK, MessageBoxImage.Error);
+                                  MessageBoxButton.OK, MessageBoxImage.Error);
             await ReloadRulesAsync();
         }
     }
@@ -635,6 +766,7 @@ public partial class MainWindow : Window
         else
         {
             _watchdogTimer.Stop();
+            _ruleWatcher?.Dispose();
             _monitor.Dispose();
             _notifyIcon?.Dispose();
         }

@@ -13,6 +13,7 @@ public class FirewallEngine
 {
     private readonly IniConfig _config = new();
     private readonly string _iniPath;
+    private readonly object _sync = new();
 
     public FirewallEngine()
     {
@@ -117,8 +118,135 @@ public class FirewallEngine
         return restoredCount;
     }
 
+    // ------------------------------------------------------------------
+    //  Rule snapshots and fingerprints
+    //
+    //  A fingerprint covers everything that decides what a rule does (name, direction,
+    //  program, protocol, ports, action, profiles, addresses, service, ICMP types,
+    //  interface types, edge traversal) but NOT the enabled state. A rule is "approved"
+    //  only while its current fingerprint is in the [ApprovedRules] section of firecon.ini,
+    //  so any change made by someone else puts the rule back into review.
+    // ------------------------------------------------------------------
+
+    private sealed class RuleSnapshot
+    {
+        public string Name = "";
+        public string Description = "";
+        public string Grouping = "";
+        public string App = "";
+        public bool Enabled;
+        public string Direction = "Outbound";
+        public string Action = "Allow";
+        public string Protocol = "Any";
+        public string LocalPorts = "*";
+        public string RemotePorts = "*";
+        public string LocalAddresses = "*";
+        public string RemoteAddresses = "*";
+        public string Profiles = "All";
+        public string Id = "";
+        public string Fingerprint = "";
+    }
+
+    private static RuleSnapshot Snapshot(dynamic rule)
+    {
+        var s = new RuleSnapshot();
+        s.Name = (string)(rule.Name ?? "");
+        s.Description = (string)(rule.Description ?? "");
+        s.Grouping = (string)(rule.Grouping ?? "");
+        s.App = (string)(rule.ApplicationName ?? "");
+        s.Enabled = (bool)rule.Enabled;
+        s.Direction = ((int)rule.Direction) == 1 ? "Inbound" : "Outbound";
+        s.Action = ((int)rule.Action) == 1 ? "Allow" : "Block";
+        s.Protocol = ConvertProtocol((int)rule.Protocol);
+        s.LocalPorts = (string)(rule.LocalPorts ?? "*");
+        s.RemotePorts = (string)(rule.RemotePorts ?? "*");
+        s.LocalAddresses = (string)(rule.LocalAddresses ?? "*");
+        s.RemoteAddresses = (string)(rule.RemoteAddresses ?? "*");
+        s.Profiles = ((int)rule.Profiles) == 0x7FFFFFFF ? "All" : (((object)rule.Profiles).ToString() ?? "");
+
+        string service = "", icmp = "", iface = "All", edge = "False";
+        try { service = (string)(rule.ServiceName ?? ""); } catch { }
+        try { icmp = (string)(rule.IcmpTypesAndCodes ?? ""); } catch { }
+        try { iface = (string)(rule.InterfaceTypes ?? "All"); } catch { }
+        try { edge = ((bool)rule.EdgeTraversal).ToString(); } catch { }
+
+        s.Id = FirewallRuleModel.ComputeRuleId(s.Name, s.Direction, s.App, s.Protocol, s.LocalPorts, s.RemotePorts);
+        s.Fingerprint = FirewallRuleModel.ComputeFingerprint(
+            s.Name, s.Direction, s.App, s.Protocol, s.LocalPorts, s.RemotePorts,
+            s.Action, s.Profiles, s.LocalAddresses, s.RemoteAddresses, service, icmp, iface, edge);
+        return s;
+    }
+
+    private bool IsApprovedFingerprint(string fingerprint)
+    {
+        lock (_sync)
+        {
+            return _config.GetValue("ApprovedRules", fingerprint, "false") == "true";
+        }
+    }
+
+    // Approvals used to be keyed by the 16-char rule id; they are now keyed by the 32-char fingerprint.
+    private bool _migrated;
+
+    private void EnsureMigrated()
+    {
+        if (_migrated) return;
+        lock (_sync)
+        {
+            if (_migrated) return;
+            try
+            {
+                if (_config.GetValue("Settings", "ApprovalFormat", "1") != "2")
+                {
+                    MigrateApprovals();
+                }
+                _migrated = true;
+            }
+            catch { }
+        }
+    }
+
+    private void MigrateApprovals()
+    {
+        var legacyApproved = _config.GetKeys("ApprovedRules").Where(k => k.Length == 16).ToList();
+        var legacySet = new HashSet<string>(legacyApproved, StringComparer.OrdinalIgnoreCase);
+        var legacyAuto = new HashSet<string>(_config.GetKeys("AutoDisabled").ToList(), StringComparer.OrdinalIgnoreCase);
+
+        dynamic policy = GetPolicy();
+        dynamic rules = policy.Rules;
+        try
+        {
+            foreach (dynamic rule in rules)
+            {
+                try
+                {
+                    RuleSnapshot s = Snapshot(rule);
+                    if (legacySet.Contains(s.Id)) _config.SetValue("ApprovedRules", s.Fingerprint, "true");
+                    if (legacyAuto.Contains(s.Id)) _config.SetValue("Quarantined", s.Fingerprint, "true");
+                }
+                catch { }
+                finally
+                {
+                    if (rule != null && Marshal.IsComObject(rule)) Marshal.ReleaseComObject(rule);
+                }
+            }
+        }
+        finally
+        {
+            if (rules != null && Marshal.IsComObject(rules)) Marshal.ReleaseComObject(rules);
+            if (policy != null && Marshal.IsComObject(policy)) Marshal.ReleaseComObject(policy);
+        }
+
+        foreach (var k in legacyApproved) _config.RemoveKey("ApprovedRules", k);
+        _config.RemoveSection("AutoDisabled");
+        _config.SetValue("Settings", "ApprovalFormat", "2");
+        _config.Save(_iniPath);
+    }
+
     public List<FirewallRuleModel> GetAllRules()
     {
+        EnsureMigrated();
+
         var list = new List<FirewallRuleModel>();
         dynamic policy = GetPolicy();
         dynamic rules = policy.Rules;
@@ -129,35 +257,26 @@ public class FirewallEngine
             {
                 try
                 {
-                    string name = rule.Name ?? "";
-                    string grouping = rule.Grouping ?? "";
-                    string direction = ((int)rule.Direction) == 1 ? "Inbound" : "Outbound";
-                    string app = rule.ApplicationName ?? "";
-                    string protoStr = ConvertProtocol((int)rule.Protocol);
-                    string lp = rule.LocalPorts ?? "*";
-                    string rp = rule.RemotePorts ?? "*";
-
-                    string ruleId = FirewallRuleModel.ComputeRuleId(name, direction, app, protoStr, lp, rp);
-
-                    bool isCore = IsCoreNetworking(grouping);
-                    bool isApproved = isCore || _config.GetValue("ApprovedRules", ruleId, "false") == "true";
+                    RuleSnapshot s = Snapshot(rule);
+                    bool isApproved = IsCoreNetworking(s.Grouping) || IsApprovedFingerprint(s.Fingerprint);
 
                     list.Add(new FirewallRuleModel
                     {
-                        Id = ruleId,
-                        Name = name,
-                        Description = rule.Description ?? "",
-                        Grouping = grouping,
-                        ApplicationName = app,
-                        Enabled = rule.Enabled,
-                        Direction = direction,
-                        Action = ((int)rule.Action) == 1 ? "Allow" : "Block",
-                        Protocol = protoStr,
-                        LocalPorts = lp,
-                        RemotePorts = rp,
-                        LocalAddresses = rule.LocalAddresses ?? "*",
-                        RemoteAddresses = rule.RemoteAddresses ?? "*",
-                        Profiles = ((int)rule.Profiles) == 0x7FFFFFFF ? "All" : rule.Profiles.ToString(),
+                        Id = s.Id,
+                        Fingerprint = s.Fingerprint,
+                        Name = s.Name,
+                        Description = s.Description,
+                        Grouping = s.Grouping,
+                        ApplicationName = s.App,
+                        Enabled = s.Enabled,
+                        Direction = s.Direction,
+                        Action = s.Action,
+                        Protocol = s.Protocol,
+                        LocalPorts = s.LocalPorts,
+                        RemotePorts = s.RemotePorts,
+                        LocalAddresses = s.LocalAddresses,
+                        RemoteAddresses = s.RemoteAddresses,
+                        Profiles = s.Profiles,
                         IsApproved = isApproved
                     });
                 }
@@ -179,93 +298,50 @@ public class FirewallEngine
         return list;
     }
 
-    public (int affectedCount, int retainedCount) SetOperatingMode(bool whitelistMode)
+    // ------------------------------------------------------------------
+    //  Quarantine: every enabled rule that is not approved (Allow OR Block, either direction)
+    //  is disabled - never deleted - and remembered so it can be reviewed later.
+    //  This runs in both Whitelist and Blacklist mode and is never undone by switching mode.
+    // ------------------------------------------------------------------
+
+    public (int Disabled, int Retained, List<string> Names) QuarantineUnapproved()
     {
-        dynamic policy = GetPolicy();
-        int affected = 0;
+        EnsureMigrated();
+
+        int disabled = 0;
         int retained = 0;
+        var names = new List<string>();
 
-        int defaultOutbound = whitelistMode ? 0 : 1;
-        try
-        {
-            policy.DefaultOutboundAction[1] = defaultOutbound;
-            policy.DefaultOutboundAction[2] = defaultOutbound;
-            policy.DefaultOutboundAction[4] = defaultOutbound;
-        }
-        catch { }
-
+        dynamic policy = GetPolicy();
         dynamic rules = policy.Rules;
-        var autoDisabledMap = new HashSet<string>(_config.GetKeys("AutoDisabled"), StringComparer.OrdinalIgnoreCase);
-
         try
         {
-            if (whitelistMode)
+            foreach (dynamic rule in rules)
             {
-                foreach (dynamic rule in rules)
+                try
                 {
-                    try
+                    if (!(bool)rule.Enabled) continue;   // already inactive, nothing to do
+
+                    RuleSnapshot s = Snapshot(rule);
+                    if (IsCoreNetworking(s.Grouping) || IsApprovedFingerprint(s.Fingerprint))
                     {
-                        if ((int)rule.Action != 1) continue;
-
-                        string name = rule.Name ?? "";
-                        string grouping = rule.Grouping ?? "";
-                        string direction = ((int)rule.Direction) == 1 ? "Inbound" : "Outbound";
-                        string app = rule.ApplicationName ?? "";
-                        string protoStr = ConvertProtocol((int)rule.Protocol);
-                        string lp = rule.LocalPorts ?? "*";
-                        string rp = rule.RemotePorts ?? "*";
-
-                        string ruleId = FirewallRuleModel.ComputeRuleId(name, direction, app, protoStr, lp, rp);
-
-                        bool isCore = IsCoreNetworking(grouping);
-                        bool isApproved = isCore || _config.GetValue("ApprovedRules", ruleId, "false") == "true";
-
-                        if (isApproved)
-                        {
-                            retained++;
-                        }
-                        else if ((bool)rule.Enabled)
-                        {
-                            rule.Enabled = false;
-                            _config.SetValue("AutoDisabled", ruleId, "true");
-                            affected++;
-                        }
+                        retained++;
+                        continue;
                     }
-                    catch { }
-                    finally
+
+                    rule.Enabled = false;
+                    lock (_sync)
                     {
-                        if (rule != null && Marshal.IsComObject(rule)) Marshal.ReleaseComObject(rule);
+                        _config.SetValue("Quarantined", s.Fingerprint, "true");
                     }
+                    disabled++;
+                    if (names.Count < 5) names.Add(ResolveDisplayName(s.Name));
                 }
-            }
-            else
-            {
-                foreach (dynamic rule in rules)
+                catch { }
+                finally
                 {
-                    try
-                    {
-                        string name = rule.Name ?? "";
-                        string direction = ((int)rule.Direction) == 1 ? "Inbound" : "Outbound";
-                        string app = rule.ApplicationName ?? "";
-                        string protoStr = ConvertProtocol((int)rule.Protocol);
-                        string lp = rule.LocalPorts ?? "*";
-                        string rp = rule.RemotePorts ?? "*";
-
-                        string ruleId = FirewallRuleModel.ComputeRuleId(name, direction, app, protoStr, lp, rp);
-
-                        if (autoDisabledMap.Contains(ruleId))
-                        {
-                            rule.Enabled = true;
-                            affected++;
-                        }
-                    }
-                    catch { }
-                    finally
-                    {
-                        if (rule != null && Marshal.IsComObject(rule)) Marshal.ReleaseComObject(rule);
-                    }
+                    if (rule != null && Marshal.IsComObject(rule)) Marshal.ReleaseComObject(rule);
                 }
-                _config.RemoveSection("AutoDisabled");
             }
         }
         finally
@@ -274,9 +350,45 @@ public class FirewallEngine
             if (policy != null && Marshal.IsComObject(policy)) Marshal.ReleaseComObject(policy);
         }
 
-        _config.SetValue("Settings", "Mode", whitelistMode ? "Whitelist" : "Blacklist");
-        _config.Save(_iniPath);
-        return (affected, retained);
+        if (disabled > 0)
+        {
+            lock (_sync)
+            {
+                _config.Save(_iniPath);
+            }
+        }
+
+        return (disabled, retained, names);
+    }
+
+    /// <summary>
+    /// Whitelist = default outbound action Block, Blacklist = default outbound action Allow.
+    /// The mode only controls that default; unapproved rules are quarantined in both modes.
+    /// </summary>
+    public (int affectedCount, int retainedCount) SetOperatingMode(bool whitelistMode)
+    {
+        dynamic policy = GetPolicy();
+        int defaultOutbound = whitelistMode ? 0 : 1;
+        try
+        {
+            policy.DefaultOutboundAction[1] = defaultOutbound;
+            policy.DefaultOutboundAction[2] = defaultOutbound;
+            policy.DefaultOutboundAction[4] = defaultOutbound;
+        }
+        catch { }
+        finally
+        {
+            if (policy != null && Marshal.IsComObject(policy)) Marshal.ReleaseComObject(policy);
+        }
+
+        var q = QuarantineUnapproved();
+
+        lock (_sync)
+        {
+            _config.SetValue("Settings", "Mode", whitelistMode ? "Whitelist" : "Blacklist");
+            _config.Save(_iniPath);
+        }
+        return (q.Disabled, q.Retained);
     }
 
     public void AddRule(FirewallRuleModel model)
@@ -293,7 +405,8 @@ public class FirewallEngine
 
         newRule.Direction = model.Direction.Equals("Inbound", StringComparison.OrdinalIgnoreCase) ? 1 : 2;
         newRule.Action = model.Action.Equals("Allow", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
-        newRule.Enabled = model.Enabled;
+        // A rule that is not approved is created disabled (it goes straight to the review list).
+        newRule.Enabled = model.Enabled && model.IsApproved;
 
         int protocol = model.Protocol.ToUpperInvariant() switch
         {
@@ -324,7 +437,20 @@ public class FirewallEngine
         policy.Rules.Add(newRule);
 
         model.Id = FirewallRuleModel.ComputeRuleId(model.Name, model.Direction, model.ApplicationName, model.Protocol, model.LocalPorts, model.RemotePorts);
-        SaveRuleToConfig(model);
+
+        // Use the fingerprint of the rule as Windows really stored it.
+        RuleSnapshot created = Snapshot(newRule);
+        model.Fingerprint = FindLiveFingerprint(model) ?? created.Fingerprint;
+
+        lock (_sync)
+        {
+            if (!model.IsApproved && model.Enabled)
+            {
+                _config.SetValue("Quarantined", model.Fingerprint, "true");
+                model.Enabled = false;
+            }
+            SaveRuleToConfig(model);
+        }
 
         if (newRule != null && Marshal.IsComObject(newRule)) Marshal.ReleaseComObject(newRule);
         if (policy != null && Marshal.IsComObject(policy)) Marshal.ReleaseComObject(policy);
@@ -357,13 +483,16 @@ public class FirewallEngine
         _config.SetValue(sec, "Profiles", model.Profiles);
         _config.SetValue(sec, "IsApproved", model.IsApproved.ToString());
 
-        if (model.IsApproved)
+        if (!string.IsNullOrEmpty(model.Fingerprint))
         {
-            _config.SetValue("ApprovedRules", model.Id, "true");
-        }
-        else
-        {
-            _config.RemoveKey("ApprovedRules", model.Id);
+            if (model.IsApproved)
+            {
+                _config.SetValue("ApprovedRules", model.Fingerprint, "true");
+            }
+            else
+            {
+                _config.RemoveKey("ApprovedRules", model.Fingerprint);
+            }
         }
 
         _config.Save(_iniPath);
@@ -401,20 +530,30 @@ public class FirewallEngine
 
     public void ToggleRuleAction(FirewallRuleModel target)
     {
+        string newAction = target.Action;
+        string newFingerprint = target.Fingerprint;
+
         dynamic policy = GetPolicy();
-        string newAction = "Allow";
         try
         {
             foreach (dynamic rule in policy.Rules)
             {
                 try
                 {
-                    if (RuleMatches(rule, target))
-                    {
-                        int currentAction = (int)rule.Action;
-                        rule.Action = currentAction == 1 ? 0 : 1;
-                        newAction = currentAction == 1 ? "Block" : "Allow";
-                    }
+                    if (!RuleMatches(rule, target)) continue;
+
+                    RuleSnapshot before = Snapshot(rule);
+                    // Duplicates share an id: only touch the exact rule that was selected.
+                    if (!string.IsNullOrEmpty(target.Fingerprint) && before.Fingerprint != target.Fingerprint) continue;
+
+                    rule.Action = before.Action == "Allow" ? 0 : 1;
+
+                    RuleSnapshot after = Snapshot(rule);
+                    newAction = after.Action;
+                    newFingerprint = after.Fingerprint;
+
+                    // Changing the action from this app must not push an approved rule back into review.
+                    MoveApproval(before.Fingerprint, after.Fingerprint);
                 }
                 finally
                 {
@@ -428,27 +567,147 @@ public class FirewallEngine
         }
 
         target.Action = newAction;
-        _config.SetValue($"Rule_{target.Id}", "Action", newAction);
-        _config.Save(_iniPath);
+        target.Fingerprint = newFingerprint;
+        lock (_sync)
+        {
+            _config.SetValue($"Rule_{target.Id}", "Action", newAction);
+            _config.Save(_iniPath);
+        }
     }
 
-    public void ApproveRule(FirewallRuleModel target)
+    private void MoveApproval(string oldFingerprint, string newFingerprint)
     {
-        target.IsApproved = true;
-        _config.SetValue("ApprovedRules", target.Id, "true");
-        _config.RemoveKey("AutoDisabled", target.Id);
-        SaveRuleToConfig(target);
+        if (oldFingerprint == newFingerprint) return;
+        lock (_sync)
+        {
+            if (_config.GetValue("ApprovedRules", oldFingerprint, "false") == "true")
+            {
+                _config.RemoveKey("ApprovedRules", oldFingerprint);
+                _config.SetValue("ApprovedRules", newFingerprint, "true");
+            }
+            if (_config.GetValue("Quarantined", oldFingerprint, "false") == "true")
+            {
+                _config.RemoveKey("Quarantined", oldFingerprint);
+                _config.SetValue("Quarantined", newFingerprint, "true");
+            }
+        }
     }
 
+    /// <summary>Enables/disables exactly the live rule(s) with this name and fingerprint.</summary>
+    private void SetEnabledByFingerprint(string name, string fingerprint, bool enabled)
+    {
+        dynamic policy = GetPolicy();
+        dynamic rules = policy.Rules;
+        try
+        {
+            foreach (dynamic rule in rules)
+            {
+                try
+                {
+                    string n = (string)(rule.Name ?? "");
+                    if (!string.Equals(n, name, StringComparison.Ordinal)) continue;
+
+                    RuleSnapshot s = Snapshot(rule);
+                    if (s.Fingerprint == fingerprint)
+                    {
+                        rule.Enabled = enabled;
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (rule != null && Marshal.IsComObject(rule)) Marshal.ReleaseComObject(rule);
+                }
+            }
+        }
+        finally
+        {
+            if (rules != null && Marshal.IsComObject(rules)) Marshal.ReleaseComObject(rules);
+            if (policy != null && Marshal.IsComObject(policy)) Marshal.ReleaseComObject(policy);
+        }
+    }
+
+    private string? FindLiveFingerprint(FirewallRuleModel model)
+    {
+        string? found = null;
+        dynamic policy = GetPolicy();
+        dynamic rules = policy.Rules;
+        try
+        {
+            foreach (dynamic rule in rules)
+            {
+                try
+                {
+                    string n = (string)(rule.Name ?? "");
+                    if (!string.Equals(n, model.Name, StringComparison.Ordinal)) continue;
+
+                    RuleSnapshot s = Snapshot(rule);
+                    if (string.Equals(s.Id, model.Id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        found = s.Fingerprint;   // the newest matching rule is the last one
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (rule != null && Marshal.IsComObject(rule)) Marshal.ReleaseComObject(rule);
+                }
+            }
+        }
+        finally
+        {
+            if (rules != null && Marshal.IsComObject(rules)) Marshal.ReleaseComObject(rules);
+            if (policy != null && Marshal.IsComObject(policy)) Marshal.ReleaseComObject(policy);
+        }
+        return found;
+    }
+
+    /// <summary>
+    /// Approves a rule. If the rule had been disabled by the quarantine it is switched back on.
+    /// Returns true when the rule was re-enabled.
+    /// </summary>
+    public bool ApproveRule(FirewallRuleModel target)
+    {
+        EnsureMigrated();
+
+        bool wasQuarantined;
+        lock (_sync)
+        {
+            target.IsApproved = true;
+            wasQuarantined = _config.GetValue("Quarantined", target.Fingerprint, "false") == "true";
+            _config.RemoveKey("Quarantined", target.Fingerprint);
+            _config.SetValue("ApprovedRules", target.Fingerprint, "true");
+        }
+
+        if (wasQuarantined)
+        {
+            SetEnabledByFingerprint(target.Name, target.Fingerprint, true);
+            target.Enabled = true;
+        }
+
+        lock (_sync)
+        {
+            SaveRuleToConfig(target);
+        }
+        return wasQuarantined;
+    }
+
+    /// <summary>Withdraws approval: the rule is disabled and goes back to the review list.</summary>
     public void RevokeRule(FirewallRuleModel target)
     {
-        target.IsApproved = false;
-        _config.RemoveKey("ApprovedRules", target.Id);
-        SaveRuleToConfig(target);
+        bool wasEnabled = target.Enabled;
+        SetEnabledByFingerprint(target.Name, target.Fingerprint, false);
 
-        if (target.Action.Equals("Allow", StringComparison.OrdinalIgnoreCase))
+        lock (_sync)
         {
-            SetRuleEnabled(target, false);
+            target.Enabled = false;
+            target.IsApproved = false;
+            _config.RemoveKey("ApprovedRules", target.Fingerprint);
+            if (wasEnabled)
+            {
+                _config.SetValue("Quarantined", target.Fingerprint, "true");
+            }
+            SaveRuleToConfig(target);
         }
     }
 
@@ -486,10 +745,7 @@ public class FirewallEngine
         public object Rule = null!;
         public string RawName = "";
         public string Id = "";
-        public string Action = "";
-        public string Profiles = "";
-        public string LocalAddresses = "";
-        public string RemoteAddresses = "";
+        public string Fingerprint = "";
     }
 
     public void DeleteRule(FirewallRuleModel target)
@@ -530,15 +786,21 @@ public class FirewallEngine
         var deleted = targets.Where(removed.Contains).ToList();
         var failed = targets.Where(t => !removed.Contains(t)).ToList();
 
-        foreach (var t in deleted)
+        lock (_sync)
         {
-            _config.RemoveSection($"Rule_{t.Id}");
-            _config.RemoveKey("ApprovedRules", t.Id);
-            _config.RemoveKey("AutoDisabled", t.Id);
-        }
-        if (deleted.Count > 0)
-        {
-            _config.Save(_iniPath);
+            foreach (var t in deleted)
+            {
+                _config.RemoveSection($"Rule_{t.Id}");
+                if (!string.IsNullOrEmpty(t.Fingerprint))
+                {
+                    _config.RemoveKey("ApprovedRules", t.Fingerprint);
+                    _config.RemoveKey("Quarantined", t.Fingerprint);
+                }
+            }
+            if (deleted.Count > 0)
+            {
+                _config.Save(_iniPath);
+            }
         }
 
         return (deleted, failed);
@@ -566,29 +828,16 @@ public class FirewallEngine
                         string name = (string)(rule.Name ?? "");
                         if (wantedNames.Contains(name))
                         {
-                            string dir = ((int)rule.Direction) == 1 ? "Inbound" : "Outbound";
-                            string app = (string)(rule.ApplicationName ?? "");
-                            string proto = ConvertProtocol((int)rule.Protocol);
-                            string lp = (string)(rule.LocalPorts ?? "*");
-                            string rp = (string)(rule.RemotePorts ?? "*");
-                            string id = FirewallRuleModel.ComputeRuleId(name, dir, app, proto, lp, rp);
+                            RuleSnapshot snap = Snapshot(rule);
 
-                            if (wantedIds.Contains(id))
+                            if (wantedIds.Contains(snap.Id))
                             {
-                                string action = ((int)rule.Action) == 1 ? "Allow" : "Block";
-                                string profiles = ((int)rule.Profiles) == 0x7FFFFFFF ? "All" : (((object)rule.Profiles).ToString() ?? "");
-                                string la = (string)(rule.LocalAddresses ?? "*");
-                                string ra = (string)(rule.RemoteAddresses ?? "*");
-
                                 candidates.Add(new ComCandidate
                                 {
                                     Rule = rule,
                                     RawName = name,
-                                    Id = id,
-                                    Action = action,
-                                    Profiles = profiles,
-                                    LocalAddresses = la,
-                                    RemoteAddresses = ra
+                                    Id = snap.Id,
+                                    Fingerprint = snap.Fingerprint
                                 });
                                 keep = true;
                             }
@@ -619,12 +868,7 @@ public class FirewallEngine
                     .ToList();
                 if (pool.Count == 0) continue;
 
-                var best = pool.FirstOrDefault(c =>
-                               c.Action == t.Action &&
-                               c.Profiles == t.Profiles &&
-                               c.LocalAddresses == t.LocalAddresses &&
-                               c.RemoteAddresses == t.RemoteAddresses)
-                           ?? pool[0];
+                var best = pool.FirstOrDefault(c => c.Fingerprint == t.Fingerprint) ?? pool[0];
                 used.Add(best);
                 plan.Add((t, best));
             }
