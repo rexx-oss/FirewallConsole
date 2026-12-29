@@ -127,7 +127,8 @@ public class BlockedConnectionMonitor : IDisposable
                 string devPath = sb.ToString();
                 if (rawPath.StartsWith(devPath, StringComparison.OrdinalIgnoreCase))
                 {
-                    return driveLetter + rawPath.Substring(devPath.Length);
+                    // Event-log paths are all lower case; restore the real capitalization.
+                    return PathCasing.Fix(driveLetter + rawPath.Substring(devPath.Length));
                 }
             }
         }

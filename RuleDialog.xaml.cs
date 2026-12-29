@@ -23,7 +23,7 @@ public partial class RuleDialog : Window
 
         if (!string.IsNullOrWhiteSpace(prefilledPath))
         {
-            TxtAppPath.Text = prefilledPath;
+            TxtAppPath.Text = PathCasing.Fix(prefilledPath);
             TxtName.Text = Path.GetFileNameWithoutExtension(prefilledPath);
         }
         if (!string.IsNullOrWhiteSpace(direction))
@@ -45,7 +45,7 @@ public partial class RuleDialog : Window
         BtnSave.Content = "Save Changes";
 
         TxtName.Text = existingRule.Name;
-        TxtAppPath.Text = existingRule.ApplicationName;
+        TxtAppPath.Text = PathCasing.Fix(existingRule.ApplicationName);
         TxtLocalPort.Text = existingRule.LocalPorts;
         TxtRemotePort.Text = existingRule.RemotePorts;
         ChkEnabled.IsChecked = existingRule.Enabled;
@@ -112,7 +112,7 @@ public partial class RuleDialog : Window
         CreatedRule = new FirewallRuleModel
         {
             Name = TxtName.Text.Trim(),
-            ApplicationName = TxtAppPath.Text.Trim(),
+            ApplicationName = PathCasing.Fix(TxtAppPath.Text.Trim()),
             Direction = ((ComboBoxItem)CmbDirection.SelectedItem).Content.ToString()!,
             Action = ((ComboBoxItem)CmbAction.SelectedItem).Content.ToString()!,
             Protocol = ((ComboBoxItem)CmbProtocol.SelectedItem).Content.ToString()!,
