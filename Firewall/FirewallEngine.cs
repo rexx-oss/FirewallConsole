@@ -13,7 +13,31 @@ public class FirewallEngine
 {
     private readonly IniConfig _config = new();
     private readonly string _iniPath;
-    private readonly object _sync = new();
+    private readonly object _sync = new();     // protects firecon.ini access
+    private readonly object _opLock = new();    // serializes rule-changing operations (add / toggle / quarantine pass)
+
+    /// <summary>
+    /// When on, enabled rules that are not approved are DELETED instead of being disabled for review.
+    /// Persisted in firecon.ini.
+    /// </summary>
+    public bool AutoDeleteUnapproved
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _config.GetValue("Settings", "AutoDeleteUnapproved", "false") == "true";
+            }
+        }
+        set
+        {
+            lock (_sync)
+            {
+                _config.SetValue("Settings", "AutoDeleteUnapproved", value ? "true" : "false");
+                _config.Save(_iniPath);
+            }
+        }
+    }
 
     public FirewallEngine()
     {
@@ -304,61 +328,124 @@ public class FirewallEngine
     //  This runs in both Whitelist and Blacklist mode and is never undone by switching mode.
     // ------------------------------------------------------------------
 
-    public (int Disabled, int Retained, List<string> Names) QuarantineUnapproved()
+    private static FirewallRuleModel ToModel(RuleSnapshot s) => new FirewallRuleModel
+    {
+        Id = s.Id,
+        Fingerprint = s.Fingerprint,
+        Name = s.Name,
+        Description = s.Description,
+        Grouping = s.Grouping,
+        ApplicationName = s.App,
+        Enabled = s.Enabled,
+        Direction = s.Direction,
+        Action = s.Action,
+        Protocol = s.Protocol,
+        LocalPorts = s.LocalPorts,
+        RemotePorts = s.RemotePorts,
+        LocalAddresses = s.LocalAddresses,
+        RemoteAddresses = s.RemoteAddresses,
+        Profiles = s.Profiles,
+        IsApproved = false
+    };
+
+    /// <summary>
+    /// One pass over the rule store. Every enabled rule that is not approved is either disabled (default)
+    /// or, with AutoDeleteUnapproved on, deleted. After a deletion the approved rules saved in firecon.ini
+    /// are restored, so a program that edits a rule you approved gets its edit reverted.
+    /// </summary>
+    public (int Disabled, int Deleted, int Retained, List<string> Names) QuarantineUnapproved()
     {
         EnsureMigrated();
 
-        int disabled = 0;
-        int retained = 0;
-        var names = new List<string>();
-
-        dynamic policy = GetPolicy();
-        dynamic rules = policy.Rules;
-        try
+        lock (_opLock)
         {
-            foreach (dynamic rule in rules)
+            bool autoDelete = AutoDeleteUnapproved;
+            int disabled = 0;
+            int deleted = 0;
+            int retained = 0;
+            var names = new List<string>();
+            var toDelete = new List<FirewallRuleModel>();
+
+            dynamic policy = GetPolicy();
+            dynamic rules = policy.Rules;
+            try
             {
-                try
+                foreach (dynamic rule in rules)
                 {
-                    if (!(bool)rule.Enabled) continue;   // already inactive, nothing to do
-
-                    RuleSnapshot s = Snapshot(rule);
-                    if (IsCoreNetworking(s.Grouping) || IsApprovedFingerprint(s.Fingerprint))
+                    try
                     {
-                        retained++;
-                        continue;
-                    }
+                        if (!(bool)rule.Enabled) continue;   // already inactive, nothing to do
 
-                    rule.Enabled = false;
+                        RuleSnapshot s = Snapshot(rule);
+                        if (IsCoreNetworking(s.Grouping) || IsApprovedFingerprint(s.Fingerprint))
+                        {
+                            retained++;
+                            continue;
+                        }
+
+                        if (names.Count < 5) names.Add(ResolveDisplayName(s.Name));
+
+                        if (autoDelete)
+                        {
+                            // Deleted after the enumeration, never while enumerating.
+                            toDelete.Add(ToModel(s));
+                            continue;
+                        }
+
+                        rule.Enabled = false;
+                        lock (_sync)
+                        {
+                            _config.SetValue("Quarantined", s.Fingerprint, "true");
+                        }
+                        disabled++;
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (rule != null && Marshal.IsComObject(rule)) Marshal.ReleaseComObject(rule);
+                    }
+                }
+            }
+            finally
+            {
+                if (rules != null && Marshal.IsComObject(rules)) Marshal.ReleaseComObject(rules);
+                if (policy != null && Marshal.IsComObject(policy)) Marshal.ReleaseComObject(policy);
+            }
+
+            if (toDelete.Count > 0)
+            {
+                // Backups of approved rules stay in firecon.ini (removeBackups: false) so an edited
+                // approved rule can be put back below.
+                var result = DeleteRulesCore(toDelete, false);
+                deleted = result.Deleted.Count;
+
+                // Anything Windows refused to delete is at least switched off.
+                foreach (var f in result.Failed)
+                {
+                    SetEnabledByFingerprint(f.Name, f.Fingerprint, false);
                     lock (_sync)
                     {
-                        _config.SetValue("Quarantined", s.Fingerprint, "true");
+                        _config.SetValue("Quarantined", f.Fingerprint, "true");
                     }
                     disabled++;
-                    if (names.Count < 5) names.Add(ResolveDisplayName(s.Name));
                 }
-                catch { }
-                finally
+
+                if (deleted > 0)
                 {
-                    if (rule != null && Marshal.IsComObject(rule)) Marshal.ReleaseComObject(rule);
+                    try { SyncStoredRulesFromConfig(); } catch { }
                 }
             }
-        }
-        finally
-        {
-            if (rules != null && Marshal.IsComObject(rules)) Marshal.ReleaseComObject(rules);
-            if (policy != null && Marshal.IsComObject(policy)) Marshal.ReleaseComObject(policy);
-        }
 
-        if (disabled > 0)
-        {
-            lock (_sync)
+            if (disabled > 0)
             {
-                _config.Save(_iniPath);
+                lock (_sync)
+                {
+                    _config.Save(_iniPath);
+                }
             }
-        }
 
-        return (disabled, retained, names);
+            return (disabled, deleted, retained, names);
+        }
     }
 
     /// <summary>
@@ -388,10 +475,19 @@ public class FirewallEngine
             _config.SetValue("Settings", "Mode", whitelistMode ? "Whitelist" : "Blacklist");
             _config.Save(_iniPath);
         }
-        return (q.Disabled, q.Retained);
+        return (q.Disabled + q.Deleted, q.Retained);
     }
 
     public void AddRule(FirewallRuleModel model)
+    {
+        // Held until the rule AND its approval are recorded, so a concurrent pass never sees it half-done.
+        lock (_opLock)
+        {
+            AddRuleCore(model);
+        }
+    }
+
+    private void AddRuleCore(FirewallRuleModel model)
     {
         Type? ruleType = Type.GetTypeFromProgID("HNetCfg.FWRule");
         if (ruleType == null)
@@ -529,6 +625,14 @@ public class FirewallEngine
     }
 
     public void ToggleRuleAction(FirewallRuleModel target)
+    {
+        lock (_opLock)
+        {
+            ToggleRuleActionCore(target);
+        }
+    }
+
+    private void ToggleRuleActionCore(FirewallRuleModel target)
     {
         string newAction = target.Action;
         string newFingerprint = target.Fingerprint;
@@ -760,6 +864,9 @@ public class FirewallEngine
     /// Only rules that were really removed are cleaned out of firecon.ini.
     /// </summary>
     public (List<FirewallRuleModel> Deleted, List<FirewallRuleModel> Failed) DeleteRules(IReadOnlyList<FirewallRuleModel> targets)
+        => DeleteRulesCore(targets, true);
+
+    private (List<FirewallRuleModel> Deleted, List<FirewallRuleModel> Failed) DeleteRulesCore(IReadOnlyList<FirewallRuleModel> targets, bool removeBackups)
     {
         foreach (var t in targets)
         {
@@ -790,7 +897,7 @@ public class FirewallEngine
         {
             foreach (var t in deleted)
             {
-                _config.RemoveSection($"Rule_{t.Id}");
+                if (removeBackups) _config.RemoveSection($"Rule_{t.Id}");
                 if (!string.IsNullOrEmpty(t.Fingerprint))
                 {
                     _config.RemoveKey("ApprovedRules", t.Fingerprint);
