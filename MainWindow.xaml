@@ -57,6 +57,9 @@
             </StackPanel>
 
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                <CheckBox x:Name="ChkAutoDelete" Content="Auto-delete unapproved" Checked="ChkAutoDelete_Changed" Unchecked="ChkAutoDelete_Changed"
+                          VerticalAlignment="Center" Margin="0,0,14,0"
+                          ToolTip="Delete rules added by other programs immediately instead of disabling them for review. Approved rules are never deleted."/>
                 <CheckBox x:Name="ChkStartOnLogin" Content="Start on Login" Checked="ChkStartOnLogin_Changed" Unchecked="ChkStartOnLogin_Changed" 
                           VerticalAlignment="Center" Margin="0,0,14,0"/>
                 <Button x:Name="ModeToggleButton" Content="Mode: Whitelist (Strict)" Click="ModeToggle_Click" Margin="0,0,8,0"/>

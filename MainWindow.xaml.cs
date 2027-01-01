@@ -42,6 +42,7 @@ public partial class MainWindow : Window
     private bool _passScheduled;
     private bool _passRunning;
     private bool _passDirty;
+    private bool _loadingSettings;
 
     [DllImport("psapi.dll")]
     private static extern bool EmptyWorkingSet(IntPtr hProcess);
@@ -218,9 +219,11 @@ public partial class MainWindow : Window
             {
                 _passDirty = false;
                 var result = await Task.Run(() => _engine.QuarantineUnapproved());
-                if (result.Disabled > 0)
+                if (result.Disabled > 0 || result.Deleted > 0)
                 {
-                    StatusLabel.Text = $"{result.Disabled} new unapproved rule(s) disabled. See the review list.";
+                    StatusLabel.Text = result.Deleted > 0
+                        ? $"{result.Deleted} unapproved rule(s) deleted automatically." + (result.Disabled > 0 ? $" {result.Disabled} could not be deleted and were disabled." : "")
+                        : $"{result.Disabled} new unapproved rule(s) disabled. See the review list.";
                     if (IsVisible) await ReloadRulesAsync();
                 }
             }
@@ -267,6 +270,10 @@ public partial class MainWindow : Window
 
             bool startOnLogin = bool.TryParse(App.Config.GetValue("Settings", "StartOnLogin", "false"), out bool sol) && sol;
             ChkStartOnLogin.IsChecked = startOnLogin;
+
+            _loadingSettings = true;
+            ChkAutoDelete.IsChecked = _engine.AutoDeleteUnapproved;
+            _loadingSettings = false;
 
             StatusLabel.Text = "Synchronizing backup rules from firecon.ini...";
             int restored = await Task.Run(() => _engine.SyncStoredRulesFromConfig());
@@ -417,6 +424,38 @@ public partial class MainWindow : Window
         {
             _notifyIcon.Text = $"Firewall Console - {(_isWhitelistMode ? "Whitelist" : "Blacklist")}";
         }
+    }
+
+    private void ChkAutoDelete_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+
+        bool enable = ChkAutoDelete.IsChecked ?? false;
+
+        if (enable)
+        {
+            var answer = ThemedMessageBox.Show(this,
+                "Rules added by other programs will be DELETED immediately instead of being disabled for review.\n\n" +
+                "Rules you approved are never deleted. If a program edits an approved rule, the edited copy is deleted " +
+                "and your saved version is restored from firecon.ini. Rules already in the review list (disabled) are left alone.\n\n" +
+                "Turn on automatic deletion?",
+                "Auto-delete unapproved rules", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+
+            if (answer != MessageBoxResult.Yes)
+            {
+                _loadingSettings = true;
+                ChkAutoDelete.IsChecked = false;
+                _loadingSettings = false;
+                return;
+            }
+        }
+
+        _engine.AutoDeleteUnapproved = enable;
+        StatusLabel.Text = enable
+            ? "Auto-delete is on: unapproved rules are deleted as soon as they appear."
+            : "Auto-delete is off: unapproved rules are disabled and listed for review.";
+
+        if (enable) ScheduleQuarantinePass();   // clean up anything that is enabled right now
     }
 
     private void ChkStartOnLogin_Changed(object sender, RoutedEventArgs e)
